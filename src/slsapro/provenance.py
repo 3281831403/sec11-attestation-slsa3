@@ -33,17 +33,28 @@ def _text(value, limit):
     return value
 
 
-def _digest(value):
+def _digest(value, allow_unpinned=False):
     if not isinstance(value, dict) or set(value) != set(DIGEST_ALGS):
         raise ValueError(ERROR)
     raw = value["sha256"]
     if not isinstance(raw, str):
         raise ValueError(ERROR)
     if raw == UNPINNED:
+        if not allow_unpinned:
+            raise ValueError(ERROR)
         return {alg: raw for alg in DIGEST_ALGS}
-    if len(raw) != 64 or any(char not in HEX_CHARS for char in raw.lower()):
+    if len(raw) != 64 or any(char not in HEX_CHARS for char in raw):
         raise ValueError(ERROR)
     return {alg: raw for alg in DIGEST_ALGS}
+
+
+def _subject_name(value):
+    name = _text(value, MAX_NAME)
+    if name.startswith("/") or "\\" in name:
+        raise ValueError(ERROR)
+    if any(segment == ".." for segment in name.split("/")):
+        raise ValueError(ERROR)
+    return name
 
 
 def _reject(stage, reason):
@@ -77,7 +88,7 @@ def profile(policy=DEFAULT_POLICY):
 def canonical_statement(document):
     """Serialize a statement into the exact bytes an attestation signs."""
     return json.dumps(
-        document, sort_keys=False, ensure_ascii=True
+        document, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode("ascii")
 
 
@@ -97,7 +108,9 @@ def parse_statement(document):
     for item in subjects:
         if not isinstance(item, dict) or set(item) != {"name", "digest"}:
             raise ValueError(ERROR)
-        name = _text(item["name"], MAX_NAME)
+        name = _subject_name(item["name"])
+        if name in names:
+            raise ValueError(ERROR)
         names.add(name)
         parsed_subjects.append({"name": name, "digest": _digest(item["digest"])})
     predicate = document["predicate"]
@@ -119,21 +132,24 @@ def parse_statement(document):
         if uri in uris:
             raise ValueError(ERROR)
         uris.add(uri)
-        parsed_materials.append({"uri": uri, "digest": _digest(item["digest"])})
+        parsed_materials.append(
+            {"uri": uri, "digest": _digest(item["digest"], allow_unpinned=True)}
+        )
+    builder_id = _text(builder["id"], MAX_URI)
     state = {
         "state": "parsed",
         "_type": TYPE,
-        "subject": sorted(parsed_subjects, key=lambda entry: entry["name"]),
+        "subject": parsed_subjects,
         "predicateType": PREDICATE_TYPE,
         "predicate": {
-            "builder": {"id": _text(builder["id"], MAX_URI)},
+            "builder": {"id": builder_id},
             "buildType": build_type,
-            "materials": sorted(parsed_materials, key=lambda entry: entry["uri"]),
+            "materials": parsed_materials,
         },
-        "subjects": sorted([entry["name"] for entry in parsed_subjects]),
-        "builder": builder["id"],
+        "subjects": sorted(names),
+        "builder": builder_id,
         "build_type": build_type,
-        "materials": sorted(parsed_materials, key=lambda entry: entry["uri"]),
+        "materials": parsed_materials,
         "unpinned": [],
     }
     state["stage"] = "parse"
@@ -148,7 +164,7 @@ def check_subjects(parsed, expected):
     if not isinstance(expected, dict) or not expected:
         raise ValueError(ERROR)
     names = set(parsed["subjects"])
-    if not names <= set(expected):
+    if names != set(expected):
         raise ValueError(ERROR)
     for item in parsed["subject"]:
         if expected[item["name"]] != item["digest"]["sha256"]:
@@ -166,6 +182,8 @@ def verify_signature(state, signature, key):
         return state
     if not isinstance(signature, str) or len(signature) != 64:
         raise ValueError(ERROR)
+    if any(char not in HEX_CHARS for char in signature):
+        raise ValueError(ERROR)
     statement = {
         "_type": state["_type"],
         "subject": state["subject"],
@@ -175,7 +193,7 @@ def verify_signature(state, signature, key):
     expected = hmac.new(
         bytes(key), canonical_statement(statement), hashlib.sha256
     ).hexdigest()
-    if not hmac.compare_digest(expected, signature.lower()):
+    if not hmac.compare_digest(expected, signature):
         raise ValueError(ERROR)
     state = dict(state)
     state["state"] = "verified"
@@ -190,13 +208,20 @@ def evaluate_policy(state, policy=DEFAULT_POLICY):
         raise ValueError(ERROR)
     if state.get("state") != "verified":
         return state
+    if state["builder"] not in ALLOWED_BUILDERS:
+        raise ValueError(ERROR)
+    if state["build_type"] not in ALLOWED_TYPES:
+        raise ValueError(ERROR)
     unpinned = []
     for item in state["materials"]:
         digest = item["digest"]["sha256"]
         if digest == UNPINNED:
             unpinned.append(item["uri"])
+    unpinned = sorted(unpinned)
+    if policy == "strict" and unpinned:
+        raise ValueError(ERROR)
     state = dict(state)
-    state["unpinned"] = sorted(unpinned)
+    state["unpinned"] = unpinned
     state["policy"] = policy
     state["state"] = "judged"
     state["stages"] = list(STAGES[:4])
